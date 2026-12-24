@@ -17,7 +17,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 set(IMGUI lib/imgui)
 add_library(ScriptLagRecorder SHARED
 	src/Common.h src/Data.h src/F4SE.h src/DllTime.h src/Lang.h src/StackSampler.h
-	src/Main.cpp src/Game.cpp src/DllTime.cpp src/StackSampler.cpp src/ModNames.cpp src/Report.cpp src/Lang.cpp src/Page.cpp src/Overlay.cpp
+	src/Main.cpp src/Game.cpp src/DllTime.cpp src/StackSampler.cpp src/ModNames.cpp src/Report.cpp src/Lang.cpp src/Page.cpp src/Overlay.cpp src/Diag.cpp
 	${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp
 	${IMGUI}/backends/imgui_impl_dx11.cpp ${IMGUI}/backends/imgui_impl_win32.cpp)
 target_include_directories(ScriptLagRecorder PRIVATE src ${IMGUI} ${IMGUI}/backends)

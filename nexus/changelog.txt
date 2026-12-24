@@ -1,4 +1,3 @@
-Now runs on every Fallout 4 version: 1.10.163 (old-gen, F4SE 0.6.23), 1.10.984 (next-gen) and 1.11.x (Anniversary). Version 1 ran on 1.11.x only: on 1.10.163 F4SE did not load it at all, so the holotape played as an empty tape.
-Rebuilt without CommonLibF4: one DLL reads the few game structures it needs itself, checked against all three game versions.
-The window is now hooked on the game's frame the same way in every version.
-Needs Address Library for F4SE Plugins for your game version, as before.
+Fix (1.10.163, and any game with a mod that wraps the game's screen code, such as DynamicTextureLOD): the holotape was read but the window never showed. The window is now hooked onto the game's own swap chain, read from the game's renderer (checked in 1.10.163, 1.10.984 and 1.11.x).
+Fix (likely, 1.11.240): crash at the main menu or when loading a save. Version 2 made a second graphics device of its own to find the screen code, which crashes the game together with some graphics mods. Version 3 makes no device of its own.
+Better log (Documents\My Games\Fallout4\F4SE\ScriptLagRecorder.log): Windows and game version, graphics DLLs in the game folder (dxgi.dll, d3d11.dll, ENB, ReShade), every F4SE plugin and loaded DLL with its version, each step the mod takes, the swap chain and window setup in detail, and any crash in the game with the module and offset it happened at and the last step. If you have a problem, please post this log on the mod page.

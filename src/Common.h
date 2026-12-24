@@ -39,6 +39,24 @@ namespace Log
 {
 	void Open();
 	void Write(int a_level, const std::string& a_text);  // 0 info, 1 warning, 2 error (Main.cpp)
+	void TryWrite(int a_level, const std::string& a_text);  // the same, but skipped if another thread is writing (crash handler)
+}
+
+// Logging that helps find problems (Diag.cpp)
+namespace Diag
+{
+	struct Probe  // around a careful read of game memory that may fail: such a failure is not logged as a fault
+	{
+		Probe();
+		~Probe();
+		Probe(const Probe&) = delete;
+		Probe& operator=(const Probe&) = delete;
+	};
+	void        Start();                       // on loading: setup lines, and the fault watch
+	void        Step(const std::string& a_what);  // "Step: ..." in the log; the last one is named with a fault
+	void        LoadedDlls();                  // every non-Windows DLL in the game, with versions
+	std::string Where(const void* a_at);       // module+offset
+	bool        HadAFault();
 }
 
 namespace logger

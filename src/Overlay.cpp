@@ -133,9 +133,19 @@ namespace
 
 	bool Setup(IDXGISwapChain* a_chain)
 	{
+		Diag::Step("setting up the window on the game's first frame");
 		DXGI_SWAP_CHAIN_DESC desc{};
-		if (FAILED(a_chain->GetDesc(&desc)) || !desc.OutputWindow) return false;
-		if (FAILED(a_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device))) || !g_device) return false;
+		if (const auto hr = a_chain->GetDesc(&desc); FAILED(hr) || !desc.OutputWindow) {
+			logger::error("Window setup: the swap chain's description could not be read ({:08X})", static_cast<std::uint32_t>(hr));
+			return false;
+		}
+		logger::info("Swap chain: {} x {}, format {}, {} buffers, {}, swap effect {}, flags {:X}", desc.BufferDesc.Width, desc.BufferDesc.Height,
+			static_cast<int>(desc.BufferDesc.Format), desc.BufferCount, desc.Windowed ? "windowed" : "full screen", static_cast<int>(desc.SwapEffect), desc.Flags);
+		if (const auto hr = a_chain->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_device)); FAILED(hr) || !g_device) {
+			logger::error("Window setup: the swap chain has no Direct3D 11 device ({:08X})", static_cast<std::uint32_t>(hr));
+			return false;
+		}
+		logger::info("Direct3D 11 device: feature level {:X}", static_cast<std::uint32_t>(g_device->GetFeatureLevel()));
 		g_device->GetImmediateContext(&g_context);
 		g_window = desc.OutputWindow;
 
@@ -150,9 +160,20 @@ namespace
 		const float scale = (std::max)(1.0f, static_cast<float>(client.bottom - client.top) / 1080.0f);
 		LoadFont(18.0f * scale);
 		ImGui::GetStyle().ScaleAllSizes(scale);
-		if (!ImGui_ImplWin32_Init(g_window) || !ImGui_ImplDX11_Init(g_device, g_context)) return false;
+		if (!ImGui_ImplWin32_Init(g_window)) {
+			logger::error("Window setup: ImGui could not use the game window");
+			return false;
+		}
+		if (!ImGui_ImplDX11_Init(g_device, g_context)) {
+			logger::error("Window setup: ImGui could not use the Direct3D 11 device");
+			return false;
+		}
 		g_wndProc = reinterpret_cast<WNDPROC>(SetWindowLongPtrW(g_window, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(&WndProcHook)));
-		if (!g_wndProc) return false;
+		if (!g_wndProc) {
+			logger::error("Window setup: the game window's message handler could not be reached ({})", GetLastError());
+			return false;
+		}
+		logger::info("Game window's message handler was at {}", Diag::Where(reinterpret_cast<const void*>(g_wndProc)));
 		if (auto** slot = ImportSlot("user32.dll", "ClipCursor")) {
 			g_clip = reinterpret_cast<ClipFn>(*slot);
 			WritePointer(slot, reinterpret_cast<void*>(&ClipHook));
@@ -175,6 +196,7 @@ namespace
 	{
 		if (g_open != g_shown) {
 			g_shown = g_open;
+			Diag::Step(g_shown ? "window shown" : "window closed");
 			Game::SetWindowOpen(g_shown);
 			if (!g_shown) g_listen = false;
 			ImGui::GetIO().ClearInputKeys();
@@ -211,9 +233,12 @@ namespace
 
 	__declspec(noinline) void DrawFailed() { logger::error("The window failed while drawing and is turned off for this session"); }
 
+	std::atomic<std::uint64_t> g_frames{ 0 };
+
 	HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* a_chain, UINT a_sync, UINT a_flags)
 	{
 		Game::CountFrame();
+		if (const auto n = ++g_frames; n == 1 || n == 600) logger::info("Present: frame {} came through the hook", n);
 		if (!g_ready && !g_failed) {
 			g_ready = Init(a_chain);
 			g_failed = !g_ready;
@@ -224,6 +249,7 @@ namespace
 			} __except (EXCEPTION_EXECUTE_HANDLER) {
 				g_failed = true;
 				g_ready = false;
+				logger::error("The window faulted while drawing (step: window drawing): it is turned off for this session");
 				DrawFailed();
 			}
 		}
@@ -237,9 +263,12 @@ namespace
 	// with some graphics mods (crash at the main menu on 1.11.240). Version 3 makes no device of its own.
 	void Hook()
 	{
+		Diag::Step("waiting for the game's renderer (swap chain)");
 		for (int i = 0; i < 2400; ++i) {
 			if (auto* chain = static_cast<IDXGISwapChain*>(Game::SwapChain())) {
 				void** table = *reinterpret_cast<void***>(chain);
+				logger::info("Game's swap chain {:X} found after {} ms; its Present is in {}", reinterpret_cast<std::uintptr_t>(chain), i * 250,
+					Diag::Where(table[8]));
 				if (table[8] == reinterpret_cast<void*>(&PresentHook)) return;
 				if (!ModuleOf(table[8])) {
 					logger::error("The game's swap chain does not look right: no window");
@@ -264,7 +293,13 @@ namespace
 namespace Overlay
 {
 	void Start() { std::thread(Hook).detach(); }
-	void Open() { g_open = true; }
+	void Open()
+	{
+		g_open = true;
+		if (!g_ready)
+			logger::warn("Window asked to open, but it is not set up: {}", g_failed ? "its setup failed (see above)" :
+				g_frames == 0 ? "no frame has come through the Present hook yet" : "the first frame is still being set up");
+	}
 	bool IsOpen() { return g_open; }
 	void Close() { g_open = false; }
 	void ListenForKey() { g_listen = true; }

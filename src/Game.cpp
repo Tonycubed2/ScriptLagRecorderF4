@@ -116,7 +116,7 @@ namespace
 		return ok;
 	}
 
-	std::uintptr_t Read(std::uintptr_t a_at)
+	std::uintptr_t ReadRaw(std::uintptr_t a_at)
 	{
 		__try {
 			return *reinterpret_cast<const std::uintptr_t*>(a_at);
@@ -125,7 +125,13 @@ namespace
 		}
 	}
 
-	bool CopyName(std::uintptr_t a_at, char* a_out, std::size_t a_size)
+	std::uintptr_t Read(std::uintptr_t a_at)
+	{
+		Diag::Probe p;
+		return ReadRaw(a_at);
+	}
+
+	bool CopyNameRaw(std::uintptr_t a_at, char* a_out, std::size_t a_size)
 	{
 		__try {
 			std::size_t n = 0;
@@ -139,13 +145,25 @@ namespace
 		}
 	}
 
-	std::uint16_t ReadU16(std::uintptr_t a_at)
+	bool CopyName(std::uintptr_t a_at, char* a_out, std::size_t a_size)
+	{
+		Diag::Probe p;
+		return CopyNameRaw(a_at, a_out, a_size);
+	}
+
+	std::uint16_t ReadU16Raw(std::uintptr_t a_at)
 	{
 		__try {
 			return *reinterpret_cast<const std::uint16_t*>(a_at);
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			return 0xFFFF;
 		}
+	}
+
+	std::uint16_t ReadU16(std::uintptr_t a_at)
+	{
+		Diag::Probe p;
+		return ReadU16Raw(a_at);
 	}
 }
 

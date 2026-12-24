@@ -182,7 +182,7 @@ namespace
 	}
 
 	// No C++ objects with destructors in here: structured exception handling needs that
-	void ReadStack(std::uintptr_t a_stack, bool a_names, Raw& a_out)
+	void ReadStackRaw(std::uintptr_t a_stack, bool a_names, Raw& a_out)
 	{
 		__try {
 			a_out.state = *reinterpret_cast<const std::uint32_t*>(a_stack + 0x68);
@@ -205,8 +205,14 @@ namespace
 		}
 	}
 
+	void ReadStack(std::uintptr_t a_stack, bool a_names, Raw& a_out)
+	{
+		Diag::Probe p;
+		ReadStackRaw(a_stack, a_names, a_out);
+	}
+
 	// The list of running stacks, copied under the engine's own lock. False: the table does not look right.
-	bool ReadStacks(std::uintptr_t a_vm, std::vector<std::pair<std::uint32_t, std::uintptr_t>>& a_out)
+	bool ReadStacksRaw(std::uintptr_t a_vm, std::vector<std::pair<std::uint32_t, std::uintptr_t>>& a_out)
 	{
 		__try {
 			const auto map = a_vm + kVMStacks;
@@ -224,6 +230,12 @@ namespace
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			return false;
 		}
+	}
+
+	bool ReadStacks(std::uintptr_t a_vm, std::vector<std::pair<std::uint32_t, std::uintptr_t>>& a_out)
+	{
+		Diag::Probe p;
+		return ReadStacksRaw(a_vm, a_out);
 	}
 
 	Kind KindOf(const Raw& a_raw)
@@ -615,6 +627,7 @@ namespace
 	{
 		static std::atomic<bool> done{ false };
 		if (g_folder.empty() || done.exchange(true)) return;
+		Diag::Step("starting DLL time on the main thread");
 		if (DllTime::Start()) logger::info("DLL time started on the main thread {}", GetCurrentThreadId());
 		else logger::error("The main thread could not be opened: DLL time is not recorded");
 	}
@@ -626,8 +639,10 @@ namespace
 	// exactly one in the player's inventory (given again if it was dropped or sold)
 	void GiveHolotape()
 	{
+		Diag::Step("giving the holotape");
 		const auto id = Game::LightPluginFormID(std::string(kPluginFile).c_str(), kHolotapeID);
 		g_holotapeID = id;
+		logger::info("Holotape form ID {:08X}", id);
 		if (!id) {
 			logger::warn("{} is not active in the load order: no holotape (the hotkey still works)", kPluginFile);
 			return;
@@ -646,7 +661,7 @@ namespace
 	{
 		const auto id = g_holotapeID.load();
 		if (a_tape && id && Game::FormIDOf(a_tape) == id) {
-			logger::info("Lag Recorder holotape played: opening the window");
+			Diag::Step("Lag Recorder holotape played: opening the window");
 			Overlay::Open();
 			return;
 		}
@@ -715,6 +730,17 @@ namespace Log
 		static const char* kLevel[] = { "I", "W", "E" };
 		std::scoped_lock l(g_logLock);
 		if (!g_logFile.is_open()) return;
+		g_logFile << std::format("[{:02}:{:02}:{:02}.{:03}] [{}] {}\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, kLevel[a_level < 0 || a_level > 2 ? 0 : a_level], a_text);
+		g_logFile.flush();
+	}
+
+	void TryWrite(int a_level, const std::string& a_text)
+	{
+		SYSTEMTIME t{};
+		GetLocalTime(&t);
+		static const char* kLevel[] = { "I", "W", "E" };
+		std::unique_lock l(g_logLock, std::try_to_lock);
+		if (!l.owns_lock() || !g_logFile.is_open()) return;
 		g_logFile << std::format("[{:02}:{:02}:{:02}.{:03}] [{}] {}\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, kLevel[a_level < 0 || a_level > 2 ? 0 : a_level], a_text);
 		g_logFile.flush();
 	}
@@ -802,11 +828,15 @@ namespace
 		case M::kMessage_GameDataReady:
 			if (static bool once = false; !once && a_msg->data) {
 				once = true;
+				Diag::Step("game data ready: starting the recorder");
+				Diag::LoadedDlls();
 				Start();
+				Diag::Step("recorder started");
 				Game::AddTask([] { StartDllTime(); });
 			}
 			break;
 		case M::kMessage_PreLoadGame:
+			Diag::Step("a save is being loaded");
 			g_loading = true;
 			Game::SetInGame(false);
 			DllTime::SetPlaying(false);
@@ -814,6 +844,7 @@ namespace
 			break;
 		case M::kMessage_PostLoadGame:
 		case M::kMessage_NewGame:
+			Diag::Step(a_msg->type == M::kMessage_NewGame ? "new game started" : std::format("save loaded ({})", a_msg->data ? "ok" : "the game says it failed"));
 			g_loading = false;
 			g_inGame = true;
 			g_loadEnded = Clock::now().time_since_epoch().count();
@@ -822,6 +853,7 @@ namespace
 			Game::AddTask([] {
 				StartDllTime();
 				GiveHolotape();
+				Diag::Step("in game");
 			});
 			break;
 		default:
@@ -841,6 +873,7 @@ namespace
 		}
 		g_game = Game::GameVersion();
 		logger::info("Fallout 4 {}", g_game);
+		Diag::Start();
 		LoadIni();
 		HookHolotape();
 		g_messaging = static_cast<f4se::F4SEMessagingInterface*>(a_f4se->QueryInterface(f4se::kInterface_Messaging));

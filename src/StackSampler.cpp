@@ -1,5 +1,16 @@
 #include "StackSampler.h"
 
+namespace Diag
+{
+	struct Probe  // Common.h
+	{
+		Probe();
+		~Probe();
+		Probe(const Probe&) = delete;
+		Probe& operator=(const Probe&) = delete;
+	};
+}
+
 #include <algorithm>
 #include <cstring>
 
@@ -11,7 +22,7 @@ namespace
 	std::uintptr_t                    g_top = 0;
 	alignas(16) std::uint8_t          g_copy[kCopyBytes];
 
-	bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_len)
+	bool SafeCopyRaw(void* a_dst, const void* a_src, std::size_t a_len)
 	{
 		__try {
 			std::memcpy(a_dst, a_src, a_len);
@@ -21,8 +32,14 @@ namespace
 		}
 	}
 
+	bool SafeCopy(void* a_dst, const void* a_src, std::size_t a_len)
+	{
+		Diag::Probe p;
+		return SafeCopyRaw(a_dst, a_src, a_len);
+	}
+
 	// the thread stopped just after a "syscall" instruction: it is inside Windows
-	bool InWindows(DWORD64 a_rip)
+	bool InWindowsRaw(DWORD64 a_rip)
 	{
 		__try {
 			const auto* p = reinterpret_cast<const std::uint8_t*>(a_rip);
@@ -32,12 +49,18 @@ namespace
 		}
 	}
 
+	bool InWindows(DWORD64 a_rip)
+	{
+		Diag::Probe p;
+		return InWindowsRaw(a_rip);
+	}
+
 	inline void Rebase(DWORD64& a_reg, std::uintptr_t a_lo, std::uintptr_t a_hi, std::uintptr_t a_newLo)
 	{
 		if (a_reg >= a_lo && a_reg < a_hi) a_reg = a_reg - a_lo + a_newLo;
 	}
 
-	std::size_t Unwind(const CONTEXT* a_start, std::size_t a_len, std::uint64_t* a_out, std::size_t a_max)
+	std::size_t UnwindRaw(const CONTEXT* a_start, std::size_t a_len, std::uint64_t* a_out, std::size_t a_max)
 	{
 		CONTEXT              ctx = *a_start;
 		const std::uintptr_t lo = a_start->Rsp, hi = lo + a_len;
@@ -73,6 +96,12 @@ namespace
 		} __except (EXCEPTION_EXECUTE_HANDLER) {
 		}
 		return n;
+	}
+
+	std::size_t Unwind(const CONTEXT* a_start, std::size_t a_len, std::uint64_t* a_out, std::size_t a_max)
+	{
+		Diag::Probe p;
+		return UnwindRaw(a_start, a_len, a_out, a_max);
 	}
 }
 
