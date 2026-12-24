@@ -1,4 +1,5 @@
-// Script and DLL Lag Recorder for Fallout 4 (F4SE), version 1. Ported from the Skyrim version 8.
+// Script and DLL Lag Recorder for Fallout 4 (F4SE), version 2: one DLL for 1.10.163, 1.10.984 and 1.11.x. Version 1
+// (built on CommonLibF4) ran on 1.11.x only; this one reads the few game structures it needs itself (Game.cpp).
 // Records which Papyrus scripts are held up, and why, and which DLL the game's main thread is busy in. It only reads;
 // it changes nothing in the script engine.
 //
@@ -18,16 +19,74 @@
 //
 // Files: Documents\My Games\Fallout4\F4SE\ScriptLagRecorder
 
-#include "F4SE/F4SE.h"
-#include "RE/Fallout.h"
-
 #include "Data.h"
+#include "F4SE.h"
 
 namespace
 {
 	using Clock = std::chrono::steady_clock;
-	using VM = RE::BSScript::Internal::VirtualMachine;
-	using State = RE::BSScript::Stack::State;
+	// BSScript::Stack::State (the same in every version)
+	enum class State : std::uint32_t
+	{
+		kRunning,
+		kFinished,
+		kWaitingOnMemory,
+		kWaitingOnLatentFunction,
+		kWaitingInOtherStackForCall,
+		kWaitingInOtherStackForReturn,
+		kWaitingInOtherStackForReturnNoPop,
+		kRetryReturnNoPop,
+		kRetryCall
+	};
+
+	// BSScript::StatsEvent (the same in every version)
+	struct StatsEvent
+	{
+		std::uint32_t runningStacksCount, suspendedStacksCount, functionMsgCount, detachedObjectCount;
+	};
+
+	// Script engine layout, the same in 1.10.163/984 and 1.11.x (both CommonLibF4 forks):
+	//   GameVM::impl +0xB0 (the VirtualMachine); VirtualMachine: overstressed +0x82BC, runningStacksLock +0xBD58
+	//   (BSSpinLock: owning thread +0, count +4), allRunningStacks +0xBD60 (BSTHashMap<u32, BSTSmartPointer<Stack>>:
+	//   capacity +0x0C, entries +0x28; an entry is 0x18: key +0, Stack* +8, next +0x10, empty when next is null);
+	//   Stack: top +0x60, state +0x68; StackFrame: previousFrame +0x08, owningFunction +0x10, self +0x28;
+	//   Object: type +0x08; ObjectTypeInfo: name +0x10; IFunction: GetName virtual 1, GetObjectTypeName virtual 2;
+	//   IVirtualMachine::RegisterForStatsEvent virtual 0x3A.
+	//   BSFixedString: a BSStringPool::Entry* (flags u16 +8, 0x4000 = shallow: the real entry is at +0x10; text at +0x18).
+	constexpr std::size_t kVMOverstressed = 0x82BC, kVMLock = 0xBD58, kVMStacks = 0xBD60;
+
+	std::uintptr_t VMNow()
+	{
+		const auto at = Game::Address(0);  // GameVM**
+		if (!at) return 0;
+		const auto gvm = *reinterpret_cast<const std::uintptr_t*>(at);
+		return gvm ? *reinterpret_cast<const std::uintptr_t*>(gvm + 0xB0) : 0;
+	}
+
+	const char* FsText(const void* a_entry)
+	{
+		auto* e = static_cast<const std::uint8_t*>(a_entry);
+		for (int i = 0; e && i < 8 && (*reinterpret_cast<const std::uint16_t*>(e + 8) & 0x4000); ++i) e = *reinterpret_cast<const std::uint8_t* const*>(e + 0x10);
+		return e ? reinterpret_cast<const char*>(e + 0x18) : nullptr;
+	}
+
+	void LockStacks(std::uintptr_t a_vm)
+	{
+		using Lock = void (*)(void*, const char*);
+		reinterpret_cast<Lock>(Game::Address(4))(reinterpret_cast<void*>(a_vm + kVMLock), nullptr);
+	}
+
+	void UnlockStacks(std::uintptr_t a_vm)
+	{
+		auto* owner = reinterpret_cast<volatile std::uint32_t*>(a_vm + kVMLock);
+		auto* count = reinterpret_cast<volatile long*>(a_vm + kVMLock + 4);
+		if (*count == 1) {
+			*owner = 0;
+			InterlockedCompareExchange(count, 0, 1);
+		} else {
+			InterlockedDecrement(count);
+		}
+	}
 
 	constexpr std::size_t   kNameLen = 128;
 	constexpr std::size_t   kManyStacks = 2000;   // above this only every 30th update is read in detail
@@ -36,7 +95,7 @@ namespace
 	constexpr double        kLongLine = 40.0;     // scripts waiting at once
 	constexpr auto          kAfterLoad = std::chrono::seconds(45);
 	constexpr auto          kPluginFile = "ScriptLagRecorder.esl"sv;
-	constexpr RE::TESFormID kHolotapeID = 0x800;  // in ScriptLagRecorder.esl
+	constexpr std::uint32_t kHolotapeID = 0x800;  // in ScriptLagRecorder.esl
 
 	struct Raw
 	{
@@ -89,47 +148,81 @@ namespace
 	Interval                                 g_interval;
 	std::atomic<std::uint64_t>               g_samples{ 0 }, g_readErrors{ 0 };
 
-	void PutName(char* a_out, const RE::BSScript::IFunction* a_func)
+	void PutText(char*& a_out, std::size_t& a_n, std::size_t a_max, const char* a_text)
 	{
-		const char* type = a_func->GetObjectTypeName().c_str();
-		const char* name = a_func->GetName().c_str();
+		for (const char* p = a_text ? a_text : "?"; *p && a_n < a_max; ++p) a_out[a_n++] = *p;
+	}
+
+	// IFunction: GetName (virtual 1) and GetObjectTypeName (virtual 2) return a BSFixedString&
+	void PutName(char* a_out, const void* a_func)
+	{
+		using Get = const void* const* (*)(const void*);
+		auto* table = *reinterpret_cast<void* const* const*>(a_func);
+		const auto* name = reinterpret_cast<Get>(table[1])(a_func);
+		const auto* type = reinterpret_cast<Get>(table[2])(a_func);
 		std::size_t n = 0;
-		for (const char* p = type ? type : "?"; *p && n < kNameLen - 2; ++p) a_out[n++] = *p;
+		PutText(a_out, n, kNameLen - 2, type && *type ? FsText(*type) : "?");
 		a_out[n++] = '.';
-		for (const char* p = name ? name : "?"; *p && n < kNameLen - 1; ++p) a_out[n++] = *p;
+		PutText(a_out, n, kNameLen - 1, name && *name ? FsText(*name) : "?");
 		a_out[n] = 0;
 	}
 
-	// The type of the object a frame runs on. The variable is read as plain memory: its own accessor would take and drop
-	// a reference, which must not happen from here. Layout: type word at 0 (an even pointer for objects), object at 8.
-	void PutSelf(char* a_out, const RE::BSScript::StackFrame* a_frame)
+	// The type of the object a frame runs on, read as plain memory (taking a reference must not happen from here).
+	// Variable: type word at 0 (an even pointer for objects), object at 8.
+	void PutSelf(char* a_out, std::uintptr_t a_frame)
 	{
-		const auto* words = reinterpret_cast<const std::uintptr_t*>(&a_frame->self);
+		const auto* words = reinterpret_cast<const std::uintptr_t*>(a_frame + 0x28);
 		if (words[0] <= 15 || (words[0] & 1) != 0 || words[1] == 0) return;
-		const auto* type = reinterpret_cast<const RE::BSScript::Object*>(words[1])->type.get();
-		const char* name = type ? type->GetName() : nullptr;
+		const auto type = *reinterpret_cast<const std::uintptr_t*>(words[1] + 0x08);
+		if (!type) return;
+		const auto* entry = *reinterpret_cast<const void* const*>(type + 0x10);
 		std::size_t n = 0;
-		for (const char* p = name ? name : ""; *p && n < kNameLen - 1; ++p) a_out[n++] = *p;
+		PutText(a_out, n, kNameLen - 1, entry ? FsText(entry) : "");
 		a_out[n] = 0;
 	}
 
 	// No C++ objects with destructors in here: structured exception handling needs that
-	void ReadStack(const RE::BSScript::Stack* a_stack, bool a_names, Raw& a_out)
+	void ReadStack(std::uintptr_t a_stack, bool a_names, Raw& a_out)
 	{
 		__try {
-			a_out.state = static_cast<std::uint32_t>(a_stack->state.underlying());
-			const RE::BSScript::StackFrame* top = a_stack->top;
-			a_out.started = top != nullptr;
+			a_out.state = *reinterpret_cast<const std::uint32_t*>(a_stack + 0x68);
+			const auto top = *reinterpret_cast<const std::uintptr_t*>(a_stack + 0x60);
+			a_out.started = top != 0;
 			if (top && a_names) {
-				if (const auto* f = top->owningFunction.get()) PutName(a_out.top, f);
-				const RE::BSScript::StackFrame* bottom = top;
-				for (std::uint32_t i = 0; i < kMaxDepth && bottom->previousFrame; ++i) bottom = bottom->previousFrame;
-				if (const auto* f = bottom->owningFunction.get()) PutName(a_out.root, f);
+				if (const auto f = *reinterpret_cast<const void* const*>(top + 0x10)) PutName(a_out.top, f);
+				auto bottom = top;
+				for (std::uint32_t i = 0; i < kMaxDepth; ++i) {
+					const auto prev = *reinterpret_cast<const std::uintptr_t*>(bottom + 0x08);
+					if (!prev) break;
+					bottom = prev;
+				}
+				if (const auto f = *reinterpret_cast<const void* const*>(bottom + 0x10)) PutName(a_out.root, f);
 				PutSelf(a_out.self, bottom);
 			}
 			a_out.ok = true;
-		} __except (1 /* EXCEPTION_EXECUTE_HANDLER */) {
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
 			a_out.ok = false;
+		}
+	}
+
+	// The list of running stacks, copied under the engine's own lock. False: the table does not look right.
+	bool ReadStacks(std::uintptr_t a_vm, std::vector<std::pair<std::uint32_t, std::uintptr_t>>& a_out)
+	{
+		__try {
+			const auto map = a_vm + kVMStacks;
+			const auto capacity = *reinterpret_cast<const std::uint32_t*>(map + 0x0C);
+			const auto entries = *reinterpret_cast<const std::uintptr_t*>(map + 0x28);
+			if (capacity == 0) return true;
+			if ((capacity & (capacity - 1)) != 0 || capacity > (1u << 20) || !entries) return false;
+			for (std::uint32_t i = 0; i < capacity; ++i) {
+				const auto e = entries + 0x18ull * i;
+				if (!*reinterpret_cast<const std::uintptr_t*>(e + 0x10)) continue;  // empty slot
+				const auto stack = *reinterpret_cast<const std::uintptr_t*>(e + 0x08);
+				if (stack) a_out.emplace_back(*reinterpret_cast<const std::uint32_t*>(e), stack);
+			}
+			return true;
+		} __except (EXCEPTION_EXECUTE_HANDLER) {
+			return false;
 		}
 	}
 
@@ -229,7 +322,10 @@ namespace
 		g_intervalStart = a_now;
 	}
 
-	void Sample(const RE::BSScript::StatsEvent& a_event, VM* a_vm)
+	std::vector<std::pair<std::uint32_t, std::uintptr_t>> g_stacks;
+	std::atomic<bool>                                     g_badTable{ false };
+
+	void Sample(const StatsEvent& a_event, std::uintptr_t a_vm)
 	{
 		const auto now = Clock::now();
 		++g_tick;
@@ -243,27 +339,28 @@ namespace
 		g_last = now;
 
 		g_raw.clear();
-		{
-			RE::BSAutoLock<RE::BSSpinLock> guard(a_vm->runningStacksLock);
-			const std::size_t count = a_vm->allRunningStacks.size();
-			if (count > kManyStacks) {
-				// a flood (the main menu start-up for example): the counts are enough
-				g_interval.maxStacks = (std::max)(g_interval.maxStacks, static_cast<std::uint32_t>(count));
-			} else {
-				g_raw.reserve(count);
-				for (const auto& [id, stack] : a_vm->allRunningStacks) {
-					if (!stack) continue;
-					Raw& raw = g_raw.emplace_back();
-					raw = {};
-					raw.ptr = stack.get();
-					raw.id = id;
-					// names are read for a new stack, until it has one, and every 8th update (where it is now)
-					const auto it = g_tracks.find(id);
-					const bool known = it != g_tracks.end() && it->second.ptr == raw.ptr && !it->second.root.empty();
-					ReadStack(stack.get(), !known || (g_tick + id) % 8 == 0, raw);
-				}
+		g_stacks.clear();
+		LockStacks(a_vm);
+		const bool good = ReadStacks(a_vm, g_stacks);
+		if (good && g_stacks.size() <= kManyStacks) {
+			g_raw.reserve(g_stacks.size());
+			for (const auto& [id, stack] : g_stacks) {
+				Raw& raw = g_raw.emplace_back();
+				raw = {};
+				raw.ptr = reinterpret_cast<const void*>(stack);
+				raw.id = id;
+				// names are read for a new stack, until it has one, and every 8th update (where it is now)
+				const auto it = g_tracks.find(id);
+				const bool known = it != g_tracks.end() && it->second.ptr == raw.ptr && !it->second.root.empty();
+				ReadStack(stack, !known || (g_tick + id) % 8 == 0, raw);
 			}
 		}
+		UnlockStacks(a_vm);
+		if (!good) {
+			if (!g_badTable.exchange(true)) logger::error("The script engine's list of running stacks does not look as expected for this game version: scripts are not recorded");
+			return;
+		}
+		if (g_stacks.size() > kManyStacks) g_interval.maxStacks = (std::max)(g_interval.maxStacks, static_cast<std::uint32_t>(g_stacks.size()));
 
 		++g_interval.samples;
 		g_interval.ms += dt;
@@ -271,7 +368,7 @@ namespace
 		g_interval.maxStacks = (std::max)(g_interval.maxStacks, a_event.runningStacksCount);
 		g_interval.queued += a_event.functionMsgCount;
 		g_interval.maxQueued = (std::max)(g_interval.maxQueued, a_event.functionMsgCount);
-		g_interval.over += a_vm->overstressed ? 1 : 0;
+		g_interval.over += *reinterpret_cast<const bool*>(a_vm + kVMOverstressed) ? 1 : 0;
 
 		{
 			std::scoped_lock l(g_lock);
@@ -317,36 +414,18 @@ namespace
 		if (now - g_intervalStart >= std::chrono::seconds(2)) CloseInterval(now);
 	}
 
-	class Sink : public RE::BSTEventSink<RE::BSScript::StatsEvent>
+	// BSTEventSink<StatsEvent>: virtual destructor, then ProcessEvent(const StatsEvent&, BSTEventSource*) -> 0 (continue)
+	class Sink
 	{
 	public:
-		RE::BSEventNotifyControl ProcessEvent(const RE::BSScript::StatsEvent& a_event, RE::BSTEventSource<RE::BSScript::StatsEvent>*) override
+		virtual ~Sink() = default;
+		virtual std::int32_t ProcessEvent(const StatsEvent& a_event, void*)
 		{
 			std::unique_lock l(g_sampleLock, std::try_to_lock);
-			if (l && g_on) {
-				if (auto* vm = VM::GetSingleton()) Sample(a_event, vm);
+			if (l && g_on && !g_badTable) {
+				if (const auto vm = VMNow()) Sample(a_event, vm);
 			}
-			return RE::BSEventNotifyControl::kContinue;
-		}
-	};
-
-	class LoadSink : public RE::BSTEventSink<RE::MenuOpenCloseEvent>
-	{
-	public:
-		RE::BSEventNotifyControl ProcessEvent(const RE::MenuOpenCloseEvent& a_event, RE::BSTEventSource<RE::MenuOpenCloseEvent>*) override
-		{
-			if (a_event.menuName == RE::LoadingMenu::MENU_NAME) {
-				g_loading = a_event.opening;
-				if (a_event.opening) g_inGame = true;  // the first loading screen is the save or a new game
-				DllTime::SetPlaying(!a_event.opening && g_inGame);
-				g_loadEnded = Clock::now().time_since_epoch().count();
-				if (a_event.opening) Overlay::Close();
-			} else if (a_event.opening && a_event.menuName == RE::MainMenu::MENU_NAME) {
-				g_inGame = false;
-				DllTime::SetPlaying(false);
-				Overlay::Close();
-			}
-			return RE::BSEventNotifyControl::kContinue;
+			return 0;
 		}
 	};
 
@@ -531,60 +610,43 @@ namespace
 		}
 	}
 
-	// DLL time has to be started by the game's main thread, because that is the thread it will look at
-	void StartDllTime(const char* a_from)
+	// DLL time has to be started by the game's main thread (F4SE's tasks run there)
+	void StartDllTime()
 	{
 		static std::atomic<bool> done{ false };
-		const auto*              main = RE::Main::GetSingleton();
-		if (g_folder.empty() || !main) return;
-		if (main->threadID != REX::W32::GetCurrentThreadId()) {
-			logger::info("DLL time: not the main thread ({}), trying again later", a_from);
-			return;
-		}
-		if (done.exchange(true)) return;
-		if (DllTime::Start()) logger::info("DLL time started on the main thread {} ({})", main->threadID, a_from);
+		if (g_folder.empty() || done.exchange(true)) return;
+		if (DllTime::Start()) logger::info("DLL time started on the main thread {}", GetCurrentThreadId());
 		else logger::error("The main thread could not be opened: DLL time is not recorded");
 	}
 
 	// ------------------------------------------------------------------------------------------------ the holotape
 
-	RE::BGSNote* g_holotape = nullptr;
+	std::atomic<std::uint32_t> g_holotapeID{ 0 };
 
-	RE::BGSNote* Holotape()
-	{
-		if (!g_holotape) {
-			if (auto* data = RE::TESDataHandler::GetSingleton()) g_holotape = data->LookupForm<RE::BGSNote>(kHolotapeID, kPluginFile);
-		}
-		return g_holotape;
-	}
-
-	// one in the player's inventory; given again if it was dropped or sold
+	// exactly one in the player's inventory (given again if it was dropped or sold)
 	void GiveHolotape()
 	{
-		auto* player = RE::PlayerCharacter::GetSingleton();
-		auto* tape = Holotape();
-		if (!player || !tape) {
-			if (!tape) logger::warn("{} is not active in the load order: no holotape (the hotkey still works)", kPluginFile);
+		const auto id = Game::LightPluginFormID(std::string(kPluginFile).c_str(), kHolotapeID);
+		g_holotapeID = id;
+		if (!id) {
+			logger::warn("{} is not active in the load order: no holotape (the hotkey still works)", kPluginFile);
 			return;
 		}
-		if (player->GetInventoryObjectCount(tape) == 0) {
-			player->AddObjectToContainer(tape, nullptr, 1, nullptr, RE::ITEM_REMOVE_REASON::kNone);
-			logger::info("Holotape given to the player");
-		}
+		Game::Console(std::format("player.removeitem {:08X} 100 1", id));
+		Game::Console(std::format("player.additem {:08X} 1 1", id));
 	}
 
 	// PipboyManager::PlayPipboyLoadHolotapeAnim(BGSNote*, bool): every holotape the player plays from the Pip-Boy goes
-	// through it (it stores the tape in holotapeToLoad, +0x180, and starts the tape-in animation). Our holotape opens the
-	// window instead and never reaches the game's code. The function's first 16 bytes are copied into a small piece of code
-	// that then jumps back, so every other holotape plays as always.
-	using PlayTape = void (*)(RE::PipboyManager*, RE::BGSNote*, bool);
+	// through it (it stores the tape in holotapeToLoad, +0x180, in all three versions). Our holotape opens the window
+	// instead and never reaches the game's code; every other holotape plays as always.
+	using PlayTape = void (*)(void*, void*, bool);
 	PlayTape g_playTape = nullptr;
 
-	void PlayTapeHook(RE::PipboyManager* a_manager, RE::BGSNote* a_tape, bool a_noAnim)
+	void PlayTapeHook(void* a_manager, void* a_tape, bool a_noAnim)
 	{
-		if (a_tape && a_tape == Holotape()) {
+		const auto id = g_holotapeID.load();
+		if (a_tape && id && Game::FormIDOf(a_tape) == id) {
 			logger::info("Lag Recorder holotape played: opening the window");
-			if (auto* queue = RE::UIMessageQueue::GetSingleton()) queue->AddMessage(RE::PipboyMenu::MENU_NAME, RE::UI_MESSAGE_TYPE::kHide);
 			Overlay::Open();
 			return;
 		}
@@ -593,45 +655,35 @@ namespace
 
 	bool HookHolotape()
 	{
-		// the start of the function in 1.11.240: mov [rsp+18h],r8b / mov [rsp+8],rcx / push r15 / sub rsp,70h
-		static constexpr std::uint8_t kStart[16] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70 };
-		REL::Relocation<std::uintptr_t> target{ RE::ID::PipboyManager::PlayPipboyLoadHolotapeAnim };
-		auto*                           code = reinterpret_cast<std::uint8_t*>(target.address());
-		if (std::memcmp(code, kStart, sizeof(kStart)) != 0) {
-			logger::error("The game's holotape function does not start as in 1.11.240: the holotape cannot open the window (the hotkey still works)");
+		// the start of the function: 1.10.163 mov [rsp+8],rbx / mov [rsp+10h],rsi / push rdi / sub rsp,20h;
+		// 1.10.984 and 1.11.x mov [rsp+18h],r8b / mov [rsp+8],rcx / push r15 / sub rsp,70h
+		static constexpr std::uint8_t kOG[15] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x57, 0x48, 0x83, 0xEC, 0x20 };
+		static constexpr std::uint8_t kNew[16] = { 0x44, 0x88, 0x44, 0x24, 0x18, 0x48, 0x89, 0x4C, 0x24, 0x08, 0x41, 0x57, 0x48, 0x83, 0xEC, 0x70 };
+		const bool og = Game::GetRuntime() == Game::Runtime::kOG;
+		const auto at = Game::Address(5);
+		if (!Game::Hook(at, og ? kOG : kNew, og ? sizeof(kOG) : sizeof(kNew), reinterpret_cast<void*>(&PlayTapeHook), reinterpret_cast<void**>(&g_playTape))) {
+			logger::error("The game's holotape function does not start as expected for {}: the holotape cannot open the window (the hotkey still works)", Game::GameVersion());
 			return false;
 		}
-		auto& trampoline = REL::GetTrampoline();
-		// the copied start, then jmp [rip+0] to the rest of the function
-		auto* back = static_cast<std::uint8_t*>(trampoline.allocate(sizeof(kStart) + 14));
-		std::memcpy(back, kStart, sizeof(kStart));
-		const std::uint8_t jump[6] = { 0xFF, 0x25, 0, 0, 0, 0 };
-		std::memcpy(back + sizeof(kStart), jump, 6);
-		const std::uintptr_t rest = target.address() + sizeof(kStart);
-		std::memcpy(back + sizeof(kStart) + 6, &rest, 8);
-		g_playTape = reinterpret_cast<PlayTape>(back);
-		(void)trampoline.write_jmp<5>(target.address(), &PlayTapeHook);
-		logger::info("Holotape hook installed at {:X}", target.address());
+		logger::info("Holotape hook installed at +{:X}", at - reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)));
 		return true;
 	}
 
 	void Start()
 	{
-		auto* vm = VM::GetSingleton();
+		const auto vm = VMNow();
 		if (!vm) {
 			logger::error("No script engine: nothing is recorded");
 			return;
 		}
-		g_folder = Win::Documents() / "My Games" / std::string(F4SE::GetSaveFolderName().empty() ? "Fallout4"sv : F4SE::GetSaveFolderName()) / "F4SE" / "ScriptLagRecorder";
+		g_folder = Game::MyGames() / "F4SE" / "ScriptLagRecorder";
 		std::error_code ec;
 		std::filesystem::create_directories(g_folder, ec);
 		g_session = Stamp("%04d%02d%02d_%02d%02d%02d");
-		LoadIni();
 		Restart();
-		static Sink     sink;
-		static LoadSink loadSink;
-		if (auto* ui = RE::UI::GetSingleton()) ui->RegisterSink<RE::MenuOpenCloseEvent>(&loadSink);
-		vm->RegisterForStatsEvent(&sink);
+		static Sink sink;
+		using Register = void (*)(std::uintptr_t, void*);
+		reinterpret_cast<Register>((*reinterpret_cast<void* const* const*>(vm))[0x3A])(vm, &sink);  // IVirtualMachine::RegisterForStatsEvent
 		g_status = Recorder::Status::kRecording;
 		std::thread(Work).detach();
 		Overlay::Start();
@@ -641,55 +693,31 @@ namespace
 
 namespace Log
 {
+	namespace
+	{
+		std::mutex    g_logLock;
+		std::ofstream g_logFile;
+	}
+
+	void Open()
+	{
+		std::scoped_lock l(g_logLock);
+		const auto       dir = Game::MyGames() / "F4SE";
+		std::error_code  ec;
+		std::filesystem::create_directories(dir, ec);
+		g_logFile.open(dir / "ScriptLagRecorder.log", std::ios::out | std::ios::trunc);
+	}
+
 	void Write(int a_level, const std::string& a_text)
 	{
-		if (a_level == 2) REX::ERROR("{}", a_text);
-		else if (a_level == 1) REX::WARN("{}", a_text);
-		else REX::INFO("{}", a_text);
+		SYSTEMTIME t{};
+		GetLocalTime(&t);
+		static const char* kLevel[] = { "I", "W", "E" };
+		std::scoped_lock l(g_logLock);
+		if (!g_logFile.is_open()) return;
+		g_logFile << std::format("[{:02}:{:02}:{:02}.{:03}] [{}] {}\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, kLevel[a_level < 0 || a_level > 2 ? 0 : a_level], a_text);
+		g_logFile.flush();
 	}
-}
-
-namespace Game
-{
-	const volatile std::uint32_t* FrameCounter()
-	{
-		auto* state = RE::BSGraphics::State::GetSingleton();
-		return state ? &state->frameCount : nullptr;
-	}
-
-	bool Paused()
-	{
-		const auto* ui = RE::UI::GetSingleton();
-		return ui && ui->menuMode > 0;
-	}
-
-	void SetWindowOpen(bool a_open)
-	{
-		F4SE::GetTaskInterface()->AddTask([a_open]() {
-			static bool paused = false;
-			if (auto* controls = RE::ControlMap::GetSingleton()) controls->ignoreKeyboardMouse = a_open;
-			if (auto* ui = RE::UI::GetSingleton()) {
-				// one count on the game's pause counter while the window is open (other mods may hold their own)
-				if (a_open && !paused) {
-					ui->menuMode += 1;
-					paused = true;
-				} else if (!a_open && paused) {
-					if (ui->menuMode > 0) ui->menuMode -= 1;
-					paused = false;
-				}
-			}
-		});
-	}
-
-	void* SwapChain()
-	{
-		auto* data = RE::BSGraphics::GetRendererData();
-		return data ? reinterpret_cast<void*>(data->renderWindow[0].swapChain) : nullptr;
-	}
-
-	std::filesystem::path DataFolder() { return std::filesystem::current_path() / "Data"; }
-	std::filesystem::path PluginsFolder() { return DataFolder() / "F4SE" / "Plugins"; }
-	bool                  InGame() { return g_inGame && !g_loading; }
 }
 
 namespace Recorder
@@ -761,29 +789,94 @@ namespace Recorder
 	}
 }
 
-F4SE_PLUGIN_LOAD(const F4SE::LoadInterface* a_f4se)
+namespace
 {
-	F4SE::Init(a_f4se, { .trampoline = true, .trampolineSize = 64 });
-	g_game = a_f4se->RuntimeVersion().string();
-	logger::info("{} {} loading; game runtime {}", kName, kVersion, g_game);
-	HookHolotape();
-	F4SE::GetMessagingInterface()->RegisterListener([](F4SE::MessagingInterface::Message* a_msg) {
+	f4se::PluginHandle            g_handle = f4se::kPluginHandle_Invalid;
+	f4se::F4SEMessagingInterface* g_messaging = nullptr;
+
+	void OnMessage(f4se::F4SEMessagingInterface::Message* a_msg)
+	{
+		using M = f4se::F4SEMessagingInterface;
+		if (!a_msg) return;
 		switch (a_msg->type) {
-		case F4SE::MessagingInterface::kGameDataReady:
-			if (static bool once = false; !once) {
+		case M::kMessage_GameDataReady:
+			if (static bool once = false; !once && a_msg->data) {
 				once = true;
 				Start();
-				F4SE::GetTaskInterface()->AddTask([] { StartDllTime("task"); });
+				Game::AddTask([] { StartDllTime(); });
 			}
 			break;
-		case F4SE::MessagingInterface::kPostLoadGame:
-		case F4SE::MessagingInterface::kNewGame:
-			StartDllTime("game loaded");
-			F4SE::GetTaskInterface()->AddTask([] { GiveHolotape(); });
+		case M::kMessage_PreLoadGame:
+			g_loading = true;
+			Game::SetInGame(false);
+			DllTime::SetPlaying(false);
+			Overlay::Close();
+			break;
+		case M::kMessage_PostLoadGame:
+		case M::kMessage_NewGame:
+			g_loading = false;
+			g_inGame = true;
+			g_loadEnded = Clock::now().time_since_epoch().count();
+			Game::SetInGame(true);
+			DllTime::SetPlaying(true);
+			Game::AddTask([] {
+				StartDllTime();
+				GiveHolotape();
+			});
 			break;
 		default:
 			break;
 		}
-	});
-	return true;
+	}
+
+	bool Load(const f4se::F4SEInterface* a_f4se)
+	{
+		Log::Open();
+		logger::info("{} {} loading; F4SE {:08X}, game {:08X}", kName, kVersion, a_f4se->f4seVersion, a_f4se->runtimeVersion);
+		if (a_f4se->isEditor) return false;
+		g_handle = a_f4se->GetPluginHandle();
+		if (!Game::Init(a_f4se->runtimeVersion, a_f4se->QueryInterface(f4se::kInterface_Task))) {
+			logger::error("not started (see above)");
+			return false;
+		}
+		g_game = Game::GameVersion();
+		logger::info("Fallout 4 {}", g_game);
+		LoadIni();
+		HookHolotape();
+		g_messaging = static_cast<f4se::F4SEMessagingInterface*>(a_f4se->QueryInterface(f4se::kInterface_Messaging));
+		if (!g_messaging || !g_messaging->RegisterListener(g_handle, "F4SE", OnMessage)) {
+			logger::error("F4SE messaging is not available: not started");
+			return false;
+		}
+		return true;
+	}
+}
+
+extern "C"
+{
+	// F4SE 0.7.x (1.10.984, 1.11.x): read before anything is called
+	__declspec(dllexport) f4se::F4SEPluginVersionData F4SEPlugin_Version = {
+		f4se::F4SEPluginVersionData::kVersion,
+		kVersion,
+		"ScriptLagRecorder",
+		"tonycubed2",
+		f4se::F4SEPluginVersionData::kAddressIndependence_AddressLibrary_1_10_980 | f4se::F4SEPluginVersionData::kAddressIndependence_AddressLibrary_1_11_137,
+		f4se::F4SEPluginVersionData::kStructureIndependence_1_10_980Layout | f4se::F4SEPluginVersionData::kStructureIndependence_1_11_137Layout,
+		{ 0 },
+		0,
+		0,
+		0,
+		{ 0 },
+	};
+
+	// F4SE 0.6.23 (1.10.163) asks first
+	__declspec(dllexport) bool F4SEPlugin_Query(const f4se::F4SEInterface* a_f4se, f4se::PluginInfo* a_info)
+	{
+		a_info->infoVersion = f4se::PluginInfo::kInfoVersion;
+		a_info->name = "ScriptLagRecorder";
+		a_info->version = kVersion;
+		return !a_f4se->isEditor && a_f4se->runtimeVersion == f4se::kRuntime_1_10_163;
+	}
+
+	__declspec(dllexport) bool F4SEPlugin_Load(const f4se::F4SEInterface* a_f4se) { return Load(a_f4se); }
 }

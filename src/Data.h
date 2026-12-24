@@ -5,7 +5,7 @@
 #include "DllTime.h"
 #include "Lang.h"
 
-inline constexpr int kVersion = 1;
+inline constexpr int kVersion = 2;
 inline constexpr const char* kName = "Script and DLL Lag Recorder";
 
 enum Kind : std::uint32_t { kStart, kTurn, kLocked, kOther, kSleep, kKinds };

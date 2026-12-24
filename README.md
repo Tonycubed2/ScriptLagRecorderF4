@@ -6,7 +6,7 @@ It only reads: it changes nothing in the script engine. Port of the Skyrim versi
 
 ## Requirements
 
-- Fallout 4 1.11.240 (current Steam version)
+- Fallout 4 1.10.163 (F4SE 0.6.23), 1.10.984 (F4SE 0.7.2) or 1.11.x (F4SE 0.7.4 or later): one DLL for all of them
 - [F4SE](https://www.nexusmods.com/fallout4/mods/42147)
 - [Address Library for F4SE Plugins](https://www.nexusmods.com/fallout4/mods/47327)
 
@@ -33,17 +33,16 @@ Russian (`ru.txt`) by subirs, from the Skyrim version.
 
 ## Build
 
-Visual Studio 2022 and [xmake](https://xmake.io), in a Developer Command Prompt:
+Visual Studio 2022 (x64) and CMake, in a Developer Command Prompt:
 
 ```
-git clone --recursive https://github.com/Tonycubed2/ScriptLagRecorderF4
-cd ScriptLagRecorderF4
-xmake config -y -m releasedbg
-xmake build -y
+cmake --preset vs2022-x64
+cmake --build build --config Release
 ```
 
-Output: `build\windows\x64\releasedbg\ScriptLagRecorder.dll`. The plugin `ScriptLagRecorder.esl` is made by
-`tools\make_esl.py` (one NOTE record, the holotape, 0x800).
+Output: `build\Release\ScriptLagRecorder.dll`. No F4SE sources or CommonLib are needed: the parts of F4SE's API used
+are in `src\F4SE.h`, the game addresses (Address Library ids for each version) and the structure fields in
+`src\Game.cpp` and `src\Main.cpp`. The plugin `ScriptLagRecorder.esl` is made by `tools\make_esl.py`.
 
 ## How it works
 
@@ -54,14 +53,15 @@ Output: `build\windows\x64\releasedbg\ScriptLagRecorder.dll`. The plugin `Script
   chain is matched to the loaded modules (same method as the Skyrim version).
 - Holotape: `PipboyManager::PlayPipboyLoadHolotapeAnim` is hooked; the Lag Recorder tape opens the window instead of
   playing, every other tape plays as always.
-- Window: Dear ImGui on the game's swap chain (Present), input from the game window's messages; while it is open the
-  game ignores keyboard and mouse and is paused.
+- Window: Dear ImGui on the swap chain's Present (found on a small swap chain of its own, so it is the same in every
+  version), input from the game window's messages; while it is open the game ignores keyboard and mouse and is paused.
 
 ## Credits and license
 
-- CommonLibF4 (libxse), GPL-3.0: https://github.com/libxse/commonlibf4
+- CommonLibF4 by libxse (https://github.com/libxse/commonlibf4) and by alandtse
+  (https://github.com/alandtse/CommonLibF4), GPL-3.0: their Address Library ids and structure layouts were used
 - Dear ImGui by Omar Cornut, MIT: https://github.com/ocornut/imgui
 - F4SE team; meh321 and the Address Library for F4SE Plugins team
 - subirs: Russian translation
 
-This mod is licensed under the GNU General Public License v3.0 (see LICENSE), as CommonLibF4 requires.
+This mod is licensed under the GNU General Public License v3.0 (see LICENSE).

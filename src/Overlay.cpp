@@ -1,8 +1,7 @@
 // The in-game window: Dear ImGui drawn over the game's frame (the swap chain's Present), with the game's keys and mouse
 // held back while it is open. Opened by the Lag Recorder holotape or the hotkey; closed with its X, Esc or the hotkey.
 //
-// - Present: the game's own swap chain (BSGraphics renderer window 0) is used; its Present entry in the table of the
-//   swap chain's functions is pointed here once the renderer is up.
+// - Present: the table of DXGI swap chain functions (shared by every swap chain) has its Present entry pointed here.
 // - Keys and mouse reach the window through the game window's message handler (subclassed). While the window is open the
 //   game itself is told to ignore keyboard and mouse, and it is paused (Game::SetWindowOpen).
 // - The game keeps the Windows mouse pointer inside its window and in the middle (ClipCursor). While our window is open
@@ -214,6 +213,7 @@ namespace
 
 	HRESULT STDMETHODCALLTYPE PresentHook(IDXGISwapChain* a_chain, UINT a_sync, UINT a_flags)
 	{
+		Game::CountFrame();
 		if (!g_ready && !g_failed) {
 			g_ready = Init(a_chain);
 			g_failed = !g_ready;
@@ -230,35 +230,54 @@ namespace
 		return g_present(a_chain, a_sync, a_flags);
 	}
 
-	// waits for the renderer, then points the swap chain's Present here
+	// The table of the swap chain's functions (every DXGI swap chain shares it) is found on a small swap chain of our own,
+	// made on a hidden window; its Present entry is pointed here. Nothing of the game's own layout is needed for that,
+	// so it is the same in every game version.
 	void Hook()
 	{
-		for (int i = 0; i < 1200; ++i) {
-			if (auto* chain = static_cast<IDXGISwapChain*>(Game::SwapChain())) {
-				void** table = *reinterpret_cast<void***>(chain);
-				if (!ModuleOf(table[8])) {
-					logger::error("The game's swap chain does not look right: no window");
-					return;
-				}
-				g_present = reinterpret_cast<PresentFn>(table[8]);
-				if (!WritePointer(&table[8], reinterpret_cast<void*>(&PresentHook))) {
-					logger::error("The swap chain's Present could not be hooked: no window");
-					return;
-				}
-				wchar_t name[MAX_PATH]{};
-				GetModuleFileNameW(static_cast<HMODULE>(ModuleOf(reinterpret_cast<const void*>(g_present))), name, MAX_PATH - 1);
-				logger::info("Present hooked (it was in {})", std::filesystem::path(name).filename().string());
-				return;
-			}
-			Sleep(250);
+		WNDCLASSEXW wc{ sizeof(wc) };
+		wc.lpfnWndProc = DefWindowProcW;
+		wc.hInstance = GetModuleHandleW(nullptr);
+		wc.lpszClassName = L"ScriptLagRecorderProbe";
+		RegisterClassExW(&wc);
+		HWND window = CreateWindowExW(0, wc.lpszClassName, L"", WS_OVERLAPPEDWINDOW, 0, 0, 64, 64, nullptr, nullptr, wc.hInstance, nullptr);
+		DXGI_SWAP_CHAIN_DESC desc{};
+		desc.BufferCount = 1;
+		desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+		desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+		desc.OutputWindow = window;
+		desc.SampleDesc.Count = 1;
+		desc.Windowed = TRUE;
+		desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+		IDXGISwapChain*      chain = nullptr;
+		ID3D11Device*        device = nullptr;
+		ID3D11DeviceContext* context = nullptr;
+		const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
+		HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &context);
+		if (FAILED(hr) || !chain) {
+			hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, levels, 2, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &context);
 		}
-		logger::error("The game's renderer never came up: no window");
+		if (FAILED(hr) || !chain) {
+			logger::error("The probe swap chain could not be made ({:08X}): no window", static_cast<std::uint32_t>(hr));
+			if (window) DestroyWindow(window);
+			return;
+		}
+		void** table = *reinterpret_cast<void***>(chain);
+		g_present = reinterpret_cast<PresentFn>(table[8]);
+		const bool ok = WritePointer(&table[8], reinterpret_cast<void*>(&PresentHook));
+		wchar_t name[MAX_PATH]{};
+		GetModuleFileNameW(static_cast<HMODULE>(ModuleOf(reinterpret_cast<const void*>(g_present))), name, MAX_PATH - 1);
+		logger::info("Present hooked{} (it was in {})", ok ? "" : " - FAILED", std::filesystem::path(name).filename().string());
+		context->Release();
+		device->Release();
+		chain->Release();
+		DestroyWindow(window);
 	}
 }
 
 namespace Overlay
 {
-	void Start() { std::thread(Hook).detach(); }
+	void Start() { Hook(); }
 	void Open() { g_open = true; }
 	bool IsOpen() { return g_open; }
 	void Close() { g_open = false; }
@@ -266,14 +285,3 @@ namespace Overlay
 	bool Listening() { return g_listen; }
 }
 
-namespace Win
-{
-	std::filesystem::path Documents()
-	{
-		PWSTR path = nullptr;
-		std::filesystem::path out;
-		if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &path)) && path) out = path;
-		CoTaskMemFree(path);
-		return out;
-	}
-}

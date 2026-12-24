@@ -1,6 +1,11 @@
 #pragma once
-// Standard headers and the log, shared by every file. The game's headers (RE/F4SE) are only in Main.cpp and Game.cpp,
-// and Windows.h only in the files that need Windows: the two do not mix well (Windows.h macros clash with CommonLib names).
+// Script and DLL Lag Recorder for Fallout 4: one DLL for 1.10.163 (F4SE 0.6.23), 1.10.984 (F4SE 0.7.2) and 1.11.x
+// (F4SE 0.7.4+). It needs no F4SE sources or CommonLib: the parts of F4SE's API it uses are in F4SE.h, and the game's
+// addresses and the few structure fields it reads are in Game.cpp, for each version.
+
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <Windows.h>
 
 #include <algorithm>
 #include <array>
@@ -32,6 +37,7 @@ using namespace std::literals;
 
 namespace Log
 {
+	void Open();
 	void Write(int a_level, const std::string& a_text);  // 0 info, 1 warning, 2 error (Main.cpp)
 }
 
@@ -45,20 +51,27 @@ namespace logger
 	void error(std::format_string<A...> a_fmt, A&&... a_args) { Log::Write(2, std::format(a_fmt, std::forward<A>(a_args)...)); }
 }
 
-// What the game side offers the Windows side (Game.cpp)
+// The game (Game.cpp)
 namespace Game
 {
-	const volatile std::uint32_t* FrameCounter();  // counts the frames the game has drawn
-	bool                          Paused();        // a menu that stops the game is open (ours too)
-	void                          SetWindowOpen(bool a_open);  // our window: pause the game and keep its keys and mouse from it
-	void*                         SwapChain();     // the game's IDXGISwapChain, once the renderer is up
-	std::filesystem::path         PluginsFolder(); // Data\F4SE\Plugins
-	std::filesystem::path         DataFolder();    // Data
-	bool                          InGame();        // a save is loaded (not the main menu, not a loading screen)
-}
+	enum class Runtime { kUnknown, kOG, kNG, kAE };  // 1.10.163, 1.10.980/984, 1.11.x
 
-// Windows calls the game side needs (Overlay.cpp)
-namespace Win
-{
-	std::filesystem::path Documents();
+	bool                          Init(std::uint32_t a_runtimeVersion, void* a_tasks);  // false (logged): not supported
+	Runtime                       GetRuntime();
+	std::string                   GameVersion();
+	std::uintptr_t                Address(int a_what);   // see Game::kWhat in Game.cpp
+	const volatile std::uint32_t* FrameCounter();        // counts the frames drawn (Overlay's Present)
+	void                          CountFrame();
+	bool                          Paused();              // a menu that stops the game is open (ours too)
+	void                          SetWindowOpen(bool a_open);  // pause the game and keep its keys and mouse from it
+	std::filesystem::path         PluginsFolder();       // Data\F4SE\Plugins
+	std::filesystem::path         DataFolder();          // Data
+	std::filesystem::path         MyGames();             // Documents\My Games\Fallout4
+	bool                          InGame();
+	void                          SetInGame(bool a_inGame);
+	bool                          AddTask(std::function<void()> a_task);  // runs on the main thread
+	bool                          Console(const std::string& a_line);     // main thread
+	std::uint32_t                 LightPluginFormID(const char* a_plugin, std::uint32_t a_object);  // 0: not loaded
+	std::uint32_t                 FormIDOf(const void* a_form);
+	bool                          Hook(std::uintptr_t a_at, const std::uint8_t* a_start, std::size_t a_len, void* a_to, void** a_original);
 }
