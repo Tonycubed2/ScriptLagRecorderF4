@@ -1,0 +1,121 @@
+#pragma once
+// What the recorder has counted, shared between Main.cpp (counts), Report.cpp (text) and Page.cpp (the window).
+
+#include "Common.h"
+#include "DllTime.h"
+#include "Lang.h"
+
+inline constexpr int kVersion = 1;
+inline constexpr const char* kName = "Script and DLL Lag Recorder";
+
+enum Kind : std::uint32_t { kStart, kTurn, kLocked, kOther, kSleep, kKinds };
+enum Phase : std::uint32_t { kPlay, kLoad, kPhases };  // kLoad: a loading screen and the 45 seconds after it
+
+constexpr std::size_t kMaxSelves = 300;
+
+struct Total
+{
+	std::uint64_t              runs = 0;
+	std::uint64_t              turns = 0;
+	std::array<double, kKinds> ms{};
+	double                     worstMs = 0.0;
+	std::uint64_t              slowRuns = 0;
+	double                     busySecs = 0.0;  // time in which at least one copy of it was always waiting
+	std::set<std::string>      selves;          // the scripts it ran on, when it is inherited from another script
+
+	void Add(const Total& a_other)
+	{
+		runs += a_other.runs;
+		turns += a_other.turns;
+		for (std::size_t i = 0; i < kKinds; ++i) ms[i] += a_other.ms[i];
+		worstMs = (std::max)(worstMs, a_other.worstMs);
+		slowRuns += a_other.slowRuns;
+		busySecs += a_other.busySecs;
+		selves.insert(a_other.selves.begin(), a_other.selves.end());
+	}
+};
+
+using Totals = std::unordered_map<std::string, Total>;
+
+struct Slow
+{
+	std::string time, script;
+	double      ms = 0.0;
+	Phase       phase = kPlay;
+};
+
+struct Snapshot
+{
+	std::array<Totals, kPhases> totals;
+	std::array<double, kPhases> secs{};       // time recorded
+	std::array<double, kPhases> longLine{};   // of that, time with more than 40 scripts waiting
+	std::array<double, kPhases> waiting{};    // scripts waiting, added up over time (divide by secs for the average)
+	std::array<std::uint32_t, kPhases> most{};
+	std::vector<Slow>           slowest;      // the longest waits, longest first
+	std::string                 started;
+};
+
+struct DllRow
+{
+	std::string dll, mod;
+	double      own = 0.0, calls = 0.0, ms = 0.0, waiting = 0.0, through = 0.0;  // share of the looks in percent; ms of every frame
+	std::uint64_t stutters = 0;
+	bool          game = false;  // Fallout4.exe itself
+};
+
+struct Row
+{
+	std::string script, mod, cause;
+	double      share = 0.0, perMinute = 0.0, worstSecs = 0.0;
+};
+
+inline double Held(const std::array<double, kKinds>& a_ms) { return a_ms[kStart] + a_ms[kTurn] + a_ms[kLocked] + a_ms[kOther]; }
+
+namespace Report
+{
+	std::string         Text(const Snapshot& a_data, const DllTime::Data& a_dlls, const std::string& a_now, const std::string& a_gameVersion, bool a_scripts);
+	std::vector<DllRow> DllRows(const DllTime::Data& a_dlls, std::size_t a_count);
+	std::vector<Row> Rows(const Snapshot& a_data, std::size_t a_count);
+}
+
+namespace ModNames
+{
+	// the mod a script comes from; reads the disk the first time, so never call it from the game's own threads
+	std::string Of(const std::string& a_script);
+	std::string OfDll(void* a_module, const std::string& a_name);
+}
+
+namespace Recorder
+{
+	enum class Status { kRecording, kOff, kOpenPapyrus, kFailed };
+
+	Status                GetStatus();
+	void                  SetOn(bool a_on);
+	void                  SetDllsOn(bool a_on);
+	void                  SetLanguage(const std::string& a_code);  // (5) switches and saves it in the INI
+	void                  AskReport();
+	void                  AskRestart();
+	bool                  Working();  // a report is being made
+	std::string           LastReport(std::string& a_path);
+	std::vector<Row>      LiveRows(double& a_playMinutes, double& a_longLinePct);
+	std::vector<DllRow>   LiveDlls(DllTime::Data& a_sums);
+	void                  PageShown();
+	std::filesystem::path Folder();
+	int                   Hotkey();               // Windows key code that opens the window, 0: none
+	void                  SetHotkey(int a_vk);    // saved in the INI
+}
+
+namespace Page
+{
+	void Render(bool& a_open);  // the window, drawn every frame while it is open
+}
+
+namespace Overlay
+{
+	void Start();               // hooks the game's frame once the renderer is up (Game::SwapChain)
+	void Open();                // shows the window (the holotape, the hotkey)
+	bool IsOpen();
+	void Close();
+	void ListenForKey();        // the next key pressed becomes the hotkey (Esc: cancel)
+	bool Listening();
+}
