@@ -7,7 +7,8 @@
 // The structure fields read here are at the same offsets in both CommonLibF4 forks (1.10.163/984 and 1.11.x):
 //   UI::menuMode +0x1E0, ControlMap::ignoreKeyboardMouse +0x141, TESForm::formID +0x14,
 //   TESDataHandler::compiledFileCollection +0xFC0 (smallFiles BSTArray at +0x18: data +0, size +0x10),
-//   TESFile::filename +0x70, TESFile::smallFileCompileIndex +0x372.
+//   TESFile::filename +0x70, TESFile::smallFileCompileIndex +0x372,
+//   BSGraphics::RendererData::renderWindow[0] +0x58, RendererWindow::swapChain +0x18.
 
 #include "Data.h"
 #include "F4SE.h"
@@ -26,14 +27,15 @@ namespace
 		kHolotape,
 		kCompileAndRun,
 		kFactories,
+		kRendererData,
 		kWhatCount
 	};
 
 	constexpr std::uint64_t kIds[3][kWhatCount] = {
-		// GameVM*   UI*      ControlMap* DataHandler* SpinLock  Holotape  CompileAndRun Factories
-		{ 996227, 548587, 325206, 711558, 1425657, 477096, 526625, 228366 },           // 1.10.163
-		{ 2689134, 2689028, 2692014, 2688883, 2192245, 2225446, 2204287, 2689177 },    // 1.10.980 / 984
-		{ 4796420, 4796314, 4799307, 4796135, 2192245, 2225446, 2204287, 4796464 },    // 1.11.x
+		// GameVM*   UI*      ControlMap* DataHandler* SpinLock  Holotape  CompileAndRun Factories RendererData*
+		{ 996227, 548587, 325206, 711558, 1425657, 477096, 526625, 228366, 1235449 },           // 1.10.163
+		{ 2689134, 2689028, 2692014, 2688883, 2192245, 2225446, 2204287, 2689177, 2704429 },    // 1.10.980 / 984
+		{ 4796420, 4796314, 4799307, 4796135, 2192245, 2225446, 2204287, 4796464, 2704429 },    // 1.11.x
 	};
 
 	Game::Runtime              g_runtime = Game::Runtime::kUnknown;
@@ -98,7 +100,7 @@ namespace
 			logger::error("{} is cut short", path.string());
 			return false;
 		}
-		static const char* kNames[] = { "GameVM", "UI", "ControlMap", "TESDataHandler", "BSSpinLock::lock", "PlayPipboyLoadHolotapeAnim", "Script::CompileAndRun", "form factories" };
+		static const char* kNames[] = { "GameVM", "UI", "ControlMap", "TESDataHandler", "BSSpinLock::lock", "PlayPipboyLoadHolotapeAnim", "Script::CompileAndRun", "form factories", "BSGraphics::RendererData" };
 		bool ok = true;
 		for (int i = 0; i < kWhatCount; ++i) {
 			const auto it = std::lower_bound(pairs.begin(), pairs.end(), a_ids[i], [](const auto& p, std::uint64_t id) { return p.first < id; });
@@ -183,6 +185,13 @@ namespace Game
 	}
 
 	std::uintptr_t Address(int a_what) { return a_what >= 0 && a_what < kWhatCount ? g_addr[a_what] : 0; }
+
+	// the game's own swap chain (renderer window 0), once the renderer is up
+	void* SwapChain()
+	{
+		const auto data = g_addr[kRendererData] ? Read(g_addr[kRendererData]) : 0;
+		return data ? reinterpret_cast<void*>(Read(data + 0x58 + 0x18)) : nullptr;
+	}
 
 	const volatile std::uint32_t* FrameCounter() { return reinterpret_cast<const volatile std::uint32_t*>(&g_frames); }
 	void                          CountFrame() { ++g_frames; }

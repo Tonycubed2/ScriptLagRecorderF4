@@ -60,6 +60,7 @@ namespace Game
 	Runtime                       GetRuntime();
 	std::string                   GameVersion();
 	std::uintptr_t                Address(int a_what);   // see Game::kWhat in Game.cpp
+	void*                         SwapChain();           // the game's own IDXGISwapChain (renderer window 0)
 	const volatile std::uint32_t* FrameCounter();        // counts the frames drawn (Overlay's Present)
 	void                          CountFrame();
 	bool                          Paused();              // a menu that stops the game is open (ours too)
