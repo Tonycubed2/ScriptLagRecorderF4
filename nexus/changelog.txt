@@ -1,0 +1,8 @@
+First release for Fallout 4 1.11.240 (F4SE + Address Library), ported from the Skyrim version 8.
+Records which Papyrus scripts are held up, how long and why, and which mod each comes from (loose files and .ba2 archives).
+Records which DLLs use the game's main thread and which one was busiest in each stutter.
+One-click report with the cause and a suggested fix for every problem script.
+Lag Recorder holotape (Pip-Boy > Inventory > Holotapes) opens the window; the game pauses while it is open.
+Set hotkey / Clear buttons in the window to also open it with a key of your choice.
+Light plugin (ESL): takes no load order slot.
+English and Russian (Russian by subirs).
